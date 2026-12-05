@@ -6,6 +6,81 @@ const GAMMA = 0.9; // discount factor
 const EPSILON_START = 0.4; // initial exploration rate
 const EPSILON_MIN = 0.05; //minimum exploration
 
+// Difficulty settings — override epsilon for Easy/Hard
+const DIFFICULTY = {
+  easy:   { epsilonOverride: 0.85, label: "Easy",   color: "#a9e34b" },
+  medium: { epsilonOverride: null,  label: "Medium", color: "#ffa94d" },
+  hard:   { epsilonOverride: 0.0,   label: "Hard",   color: "#ff6b6b" },
+};
+
+// ── Minimax ──────────────────────────────────────────────────────
+// Returns the best move index for the AI ("O") using exhaustive tree search.
+// Minimax guarantees optimal play — it never loses if one exists.
+// This is the conceptual ancestor of chess engines (which add alpha-beta
+// pruning + depth limits because the chess tree is astronomically larger).
+function minimax(board, isMaximizing, alpha = -Infinity, beta = Infinity) {
+  const result = checkWinnerRaw(board);
+  if (result === "O") return  1;   // AI wins
+  if (result === "X") return -1;   // player wins
+  if (result === "draw") return 0; // draw
+
+  const available = getEmptySquares(board);
+
+  if (isMaximizing) {
+    // AI's turn — maximize score
+    let best = -Infinity;
+    for (const sq of available) {
+      board[sq] = "O";
+      const score = minimax(board, false, alpha, beta);
+      board[sq] = null;
+      best = Math.max(best, score);
+      alpha = Math.max(alpha, best);
+      if (beta <= alpha) break; // alpha-beta pruning
+    }
+    return best;
+  } else {
+    // Player's turn — minimize score
+    let best = Infinity;
+    for (const sq of available) {
+      board[sq] = "X";
+      const score = minimax(board, true, alpha, beta);
+      board[sq] = null;
+      best = Math.min(best, score);
+      beta = Math.min(beta, best);
+      if (beta <= alpha) break; // alpha-beta pruning
+    }
+    return best;
+  }
+}
+
+// Returns the best square index for AI using Minimax
+function minimaxBestMove(board) {
+  const available = getEmptySquares(board);
+  let bestScore = -Infinity;
+  let bestMove = available[0];
+  for (const sq of available) {
+    board[sq] = "O";
+    const score = minimax(board, false);
+    board[sq] = null;
+    if (score > bestScore) { bestScore = score; bestMove = sq; }
+  }
+  return { move: bestMove, score: bestScore };
+}
+
+// Lightweight winner check (returns "X" | "O" | "draw" | null) for Minimax recursion
+function checkWinnerRaw(board) {
+  const lines = [[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
+  for (const [a,b,c] of lines) {
+    if (board[a] && board[a] === board[b] && board[a] === board[c]) return board[a];
+  }
+  if (board.every(c => c !== null)) return "draw";
+  return null;
+}
+
+// Hard mode uses Minimax once the AI has played enough games to have a
+// meaningful Q-table, then switches fully to Minimax for optimal play.
+const MINIMAX_THRESHOLD = 20; // games before Hard switches to Minimax
+
 function boardKey(board) {
     return board.map(c => c || "-").join("");
 }
@@ -17,7 +92,7 @@ function getWinner(board) {
         [0,4,8], [2,4,6]
     ];
     for (const [a,b,c] of lines) {
-        if(board[a] && board[a] === board[b] && board[a] === board[c]) return board[a];
+        if(board[a] && board[a] === board[b] && board[a] == board[c]) return board[a];
     }
     return null;
 }
@@ -50,10 +125,11 @@ class QLearningAgent {
         }
         this.episodeHistory = []; // (state, action) paris for current game
     }
-    getEpsilon() {
-        // Decay exploration as moe games are played
-        const decay = Math.max(EPSILON_MIN, EPSILON_START - (this.gamesPlayed * 0.005));
-        return decay;
+    getEpsilon(difficulty = "medium") {
+        const cfg = DIFFICULTY[difficulty];
+        // Easy/Hard: fixed override. Medium: natural decay.
+        if (cfg.epsilonOverride !== null) return cfg.epsilonOverride;
+        return Math.max(EPSILON_MIN, EPSILON_START - (this.gamesPlayed * 0.005));
     }
 
     getQ(state, action) {
@@ -65,14 +141,21 @@ class QLearningAgent {
         this.qTable.set(`${state}:${action}`, value);
     }
 
-    chooseAction(board) {
-        const state = boardKey(board);
+    chooseAction(board, difficulty = "medium") {
         const available = getEmptySquares(board);
-        if (available.length === 0) return null;
-        // Epsilon-greedy
-        if (Math.random() < this.getEpsilon()){
-            // Exploration: sometimes bias toward countering player's favorate spots
-            return this._explorationMove(board, available);
+        if (available.length === 0) return { move: null, score: 0, usedMinimax: false };
+
+        // Hard mode + enough training → use Minimax (perfect play)
+        if (difficulty === "hard" && this.gamesPlayed >= MINIMAX_THRESHOLD) {
+            const result = minimaxBestMove([...board]);
+            return { ...result, usedMinimax: true };
+        }
+
+        const state = boardKey(board);
+        // Epsilon-greedy with difficulty-adjusted epsilon
+        if (Math.random() < this.getEpsilon(difficulty)) {
+            const move = this._explorationMove(board, available);
+            return { move, score: this.getQ(state, move), usedMinimax: false };
         }
         // Exploitation: pick highest Q
         let best = -Infinity;
@@ -81,7 +164,7 @@ class QLearningAgent {
             const q = this.getQ(state, a);
             if (q > best) { best = q; bestAction = a; }
         }
-        return bestAction;
+        return { move: bestAction, score: best, usedMinimax: false };
     }
     _explorationMove(board, available) {
         // With some probablity, block players favorite square
@@ -249,8 +332,9 @@ export default function TicTacToeAI() {
   const [topSquares, setTopSquares] = useState([]);
   const [aiWatching, setAiWatching] = useState([]);
   const [loaded, setLoaded] = useState(false);
-  // eslint-disable-next-line no-unused-vars
-  const [lastLoser, setLastLoser] = useState(null);
+  const [lastLoser, setLastLoser] = useState(null); // "player" | "ai" | null
+  const [difficulty, setDifficulty] = useState("medium");
+  const [lastMoveInfo, setLastMoveInfo] = useState(null); // { score, usedMinimax }
   const agentRef = useRef(null);
 
   // Load agent from storage
@@ -264,11 +348,12 @@ export default function TicTacToeAI() {
     });
   }, []);
 
-  const doAiMove = useCallback((currentBoard, currentAgent) => {
+  const doAiMove = useCallback((currentBoard, currentAgent, diff = "medium") => {
     setTimeout(() => {
-      const action = currentAgent.chooseAction(currentBoard);
+      const { move: action, score, usedMinimax } = currentAgent.chooseAction(currentBoard, diff);
       if (action === null) return;
 
+      setLastMoveInfo({ score, usedMinimax });
       currentAgent.recordMove(currentBoard, action);
 
       const newBoard = [...currentBoard];
@@ -294,7 +379,6 @@ export default function TicTacToeAI() {
       } else {
         setPlayerTurn(true);
         setStatus("Your turn");
-        // Show AI's watched squares
         setAiWatching(currentAgent.getTopPlayerSquares());
       }
       setAgent({...currentAgent});
@@ -313,6 +397,7 @@ export default function TicTacToeAI() {
     setPlayerTurn(false);
     setStatus("AI thinking…");
     setAiWatching([]);
+    setLastMoveInfo(null);
 
     const result = checkWinner(newBoard);
     if (result) {
@@ -334,9 +419,9 @@ export default function TicTacToeAI() {
       return;
     }
 
-    doAiMove(newBoard, a);
+    doAiMove(newBoard, a, difficulty);
   }
-  
+
   function resetGame() {
     const aiGoesFirst = lastLoser === "ai";
     const emptyBoard = Array(9).fill(null);
@@ -344,12 +429,12 @@ export default function TicTacToeAI() {
     setWinner(null);
     setWinLine([]);
     setLastLoser(null);
+    setLastMoveInfo(null);
     setAiWatching(agentRef.current?.getTopPlayerSquares() || []);
-
     if (aiGoesFirst) {
       setPlayerTurn(false);
-      setStatus("AI goes first...");
-      doAiMove(emptyBoard, agentRef.current);
+      setStatus("AI goes first…");
+      doAiMove(emptyBoard, agentRef.current, difficulty);
     } else {
       setPlayerTurn(true);
       setStatus("Your turn");
@@ -365,14 +450,18 @@ export default function TicTacToeAI() {
     setTopSquares([]);
     setAiWatching([]);
     setLastLoser(null);
+    setLastMoveInfo(null);
     setBoard(Array(9).fill(null));
     setWinner(null);
     setWinLine([]);
     setPlayerTurn(true);
-    setStatus("AI reset! Your turn.");
-    }
+    setStatus("Your turn");
+  }
 
-  const epsilonPct = agent ? Math.round(Math.max(EPSILON_MIN, EPSILON_START - ((agent.gamesPlayed || 0) * 0.005)) * 100) : Math.round(EPSILON_START * 100);
+  const rawEpsilon = agent
+    ? (agentRef.current?.getEpsilon(difficulty) ?? EPSILON_START)
+    : EPSILON_START;
+  const epsilonPct = Math.round(rawEpsilon * 100);
   const qTableSize = agent?.qTable?.size || agentRef.current?.qTable?.size || 0;
 
   return (
@@ -397,12 +486,12 @@ export default function TicTacToeAI() {
           padding: "20px 18px",
           marginBottom: 16,
         }}>
-          <div style={{ fontSize: 11, letterSpacing: 3, color: "rgba(255,220,220,0.62)", marginBottom: 14, textTransform:"uppercase" }}>Record</div>
-          <StatBar label="Your Wins" value={stats.losses} total={stats.gamesPlayed} color="#60c8ff" />
-          <StatBar label="AI Wins" value={stats.wins} total={stats.gamesPlayed} color="#ff6b6b" />
+          <div style={{ fontSize: 11, letterSpacing: 3, color: "rgba(255,255,255,0.35)", marginBottom: 14, textTransform:"uppercase" }}>Record</div>
+          <StatBar label="Your wins" value={stats.losses} total={stats.gamesPlayed} color="#60c8ff" />
+          <StatBar label="AI wins" value={stats.wins} total={stats.gamesPlayed} color="#ff6b6b" />
           <StatBar label="Draws" value={stats.draws} total={stats.gamesPlayed} color="#aaa" />
-          <div style={{ marginTop:12, fontSize:12, color:"rgba(225, 220, 220, 0.62)", textAlign:"center" }}>
-            {stats.gamesPlayed} Games Played
+          <div style={{ marginTop:12, fontSize:11, color:"rgba(255,255,255,0.3)", textAlign:"center" }}>
+            {stats.gamesPlayed} games played
           </div>
         </div>
 
@@ -412,10 +501,10 @@ export default function TicTacToeAI() {
           borderRadius: 16,
           padding: "20px 18px",
         }}>
-          <div style={{ fontSize: 11, letterSpacing: 3, color: "rgba(255,220,220,0.62)", marginBottom: 14, textTransform:"uppercase" }}>AI Brain</div>
+          <div style={{ fontSize: 11, letterSpacing: 3, color: "rgba(255,255,255,0.35)", marginBottom: 14, textTransform:"uppercase" }}>AI Brain</div>
 
-          <div style={{ display:"flex", justifyContent:"space-between", fontSize:12, color:"rgba(255,220,220,0.62)", marginBottom:8 }}>
-            <span>Exploration rate</span>
+          <div style={{ display:"flex", justifyContent:"space-between", fontSize:12, color:"rgba(255,255,255,0.5)", marginBottom:8 }}>
+            <span>Explore rate</span>
             <span style={{color: epsilonPct > 20 ? "#ffa94d" : "#a9e34b"}}>{epsilonPct}%</span>
           </div>
           <div style={{ height:4, background:"rgba(255,255,255,0.08)", borderRadius:2, marginBottom:16 }}>
@@ -425,10 +514,62 @@ export default function TicTacToeAI() {
           <div style={{ fontSize:12, color:"rgba(255,255,255,0.5)", marginBottom:4 }}>Q-table entries</div>
           <div style={{ fontSize:22, fontWeight:700, color:"#e0e0e0", marginBottom:16 }}>{qTableSize.toLocaleString()}</div>
 
+          {/* Last move confidence */}
+          {lastMoveInfo && (
+            <div style={{
+              marginBottom: 16,
+              padding: "10px 12px",
+              background: lastMoveInfo.usedMinimax
+                ? "rgba(255,220,50,0.08)"
+                : "rgba(255,255,255,0.04)",
+              border: `1px solid ${lastMoveInfo.usedMinimax ? "rgba(255,220,50,0.3)" : "rgba(255,255,255,0.08)"}`,
+              borderRadius: 10,
+            }}>
+              <div style={{ fontSize:11, color:"rgba(255,255,255,0.35)", marginBottom:6, letterSpacing:2, textTransform:"uppercase" }}>
+                Last move
+              </div>
+              {lastMoveInfo.usedMinimax ? (
+                <div style={{ fontSize:12, color:"rgba(255,220,50,0.9)", fontWeight:600 }}>
+                  ⚡ Minimax — perfect play
+                </div>
+              ) : (
+                <>
+                  <div style={{ fontSize:11, color:"rgba(255,255,255,0.4)", marginBottom:4 }}>
+                    Q-confidence
+                  </div>
+                  {/* Score runs roughly -1 to +1; map to 0–100% bar */}
+                  <div style={{ height:4, background:"rgba(255,255,255,0.08)", borderRadius:2, marginBottom:4 }}>
+                    <div style={{
+                      height:"100%",
+                      width:`${Math.round(((lastMoveInfo.score + 1) / 2) * 100)}%`,
+                      background: lastMoveInfo.score > 0.3 ? "#ff6b6b" : lastMoveInfo.score > 0 ? "#ffa94d" : "#aaa",
+                      borderRadius:2,
+                      transition:"width 0.4s ease",
+                    }} />
+                  </div>
+                  <div style={{ fontSize:11, color:"rgba(255,255,255,0.4)" }}>
+                    {lastMoveInfo.score > 0.5 ? "Very confident" :
+                     lastMoveInfo.score > 0.1 ? "Confident" :
+                     lastMoveInfo.score > -0.1 ? "Uncertain" : "Guessing"}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* Hard mode Minimax warning */}
+          {difficulty === "hard" && (
+            <div style={{ marginBottom:12, fontSize:11, color:"rgba(255,100,100,0.6)", lineHeight:1.5 }}>
+              {agentRef.current?.gamesPlayed >= MINIMAX_THRESHOLD
+                ? "⚡ Minimax active — playing perfectly"
+                : `📈 Minimax unlocks in ${MINIMAX_THRESHOLD - (agentRef.current?.gamesPlayed || 0)} games`}
+            </div>
+          )}
+
           {topSquares.length > 0 && (
             <>
               <div style={{ fontSize:11, color:"rgba(255,255,255,0.35)", marginBottom:8, letterSpacing:2, textTransform:"uppercase" }}>Your patterns</div>
-              <div style={{ fontSize:12, fontWeight:700, color:"rgba(80,180,255,0.8)" }}>
+              <div style={{ fontSize:12, color:"rgba(80,180,255,0.8)" }}>
                 You often play: {topSquares.map(s => SQUARE_LABELS[s]).join(", ")}
               </div>
             </>
@@ -450,11 +591,31 @@ export default function TicTacToeAI() {
           }}>
             Tic·Tac·Toe
           </h1>
-          <div style={{ textAlign:"center", fontSize:12, color:"rgba(255,220,220,0.62)", letterSpacing:3, marginTop:4 }}>
+          <div style={{ textAlign:"center", fontSize:12, color:"rgba(255,255,255,0.3)", letterSpacing:3, marginTop:4 }}>
             ADAPTIVE AI
           </div>
-          <div style={{ textAlign:"center", fontSize:11, color:"rgba(255,220,220,0.62)", letterSpacing:2, marginTop:4 }}>
-            {lastLoser === "ai" ? "AI goes first (you won last)" : "You go first!"}
+          {/* Difficulty selector */}
+          <div style={{ display:"flex", justifyContent:"center", gap:6, marginTop:12 }}>
+            {Object.entries(DIFFICULTY).map(([key, cfg]) => {
+              const active = difficulty === key;
+              return (
+                <button key={key} onClick={() => setDifficulty(key)} style={{
+                  padding: "4px 12px",
+                  borderRadius: 8,
+                  border: `1px solid ${active ? cfg.color : "rgba(255,255,255,0.1)"}`,
+                  background: active ? `${cfg.color}22` : "transparent",
+                  color: active ? cfg.color : "rgba(255,255,255,0.3)",
+                  fontSize: 11,
+                  fontFamily: "inherit",
+                  fontWeight: active ? 700 : 400,
+                  cursor: "pointer",
+                  letterSpacing: 1,
+                  transition: "all 0.15s",
+                }}>
+                  {cfg.label}
+                </button>
+              );
+            })}
           </div>
         </div>
 
@@ -494,13 +655,13 @@ export default function TicTacToeAI() {
         </div>
 
         {/* Legend */}
-        <div style={{ display:"flex", gap:20, fontSize:11, color:"rgba(255,220,220,0.62)" }}>
+        <div style={{ display:"flex", gap:20, fontSize:11, color:"rgba(255,255,255,0.3)" }}>
           <span>🔵 = You (X)</span>
           <span>🔴 = AI (O)</span>
         </div>
         {!winner && playerTurn && topSquares.length > 0 && (
-          <div style={{ fontSize:11, color:"rgba(255,220,220,0.62)", textAlign:"center" }}>
-            <span style={{color:"rgba(243, 24, 24, 0.71)"}}>AI↑</span> = AI watching · <span style={{color:"rgba(40, 142, 220, 0.68)"}}>★</span> = your fav square
+          <div style={{ fontSize:11, color:"rgba(255,255,255,0.25)", textAlign:"center" }}>
+            <span style={{color:"rgba(255,80,80,0.5)"}}>AI↑</span> = AI watching · <span style={{color:"rgba(80,180,255,0.5)"}}>★</span> = your fav square
           </div>
         )}
 
@@ -526,7 +687,7 @@ export default function TicTacToeAI() {
             background: "rgba(255,80,80,0.07)",
             border: "1px solid rgba(255,80,80,0.2)",
             borderRadius: 10,
-            color: "rgba(245, 40, 40, 0.86)",
+            color: "rgba(255,100,100,0.6)",
             cursor: "pointer",
             fontSize: 12,
             fontFamily: "inherit",
@@ -546,7 +707,7 @@ export default function TicTacToeAI() {
           borderRadius: 16,
           padding: "20px 18px",
         }}>
-          <div style={{ fontSize:11, letterSpacing:3, color:"rgba(255,220,220,0.62)", marginBottom:14, textTransform:"uppercase" }}>How It Learns</div>
+          <div style={{ fontSize:11, letterSpacing:3, color:"rgba(255,255,255,0.35)", marginBottom:14, textTransform:"uppercase" }}>How It Learns</div>
           {[
             { icon:"🧠", title:"Q-Learning", desc:"Maps board states → move values, updated after every game." },
             { icon:"👁️", title:"Pattern Memory", desc:"Tracks your favorite squares and tries to counter them." },
@@ -555,10 +716,10 @@ export default function TicTacToeAI() {
           ].map(({ icon, title, desc }) => (
             <div key={title} style={{ marginBottom:14 }}>
               <div style={{ fontSize:13, color:"rgba(255,255,255,0.75)", fontWeight:600, marginBottom:3 }}>{icon} {title}</div>
-              <div style={{ fontSize:11, color:"rgba(255,220,220,0.62)", lineHeight:1.5 }}>{desc}</div>
+              <div style={{ fontSize:11, color:"rgba(255,255,255,0.35)", lineHeight:1.5 }}>{desc}</div>
             </div>
           ))}
-          <div style={{ marginTop:8, padding:"10px 12px", background:"rgba(255,220,50,0.06)", border:"1px solid rgba(255,220,50,0.15)", borderRadius:8, fontSize:11, fontWeight:600, color:"rgba(255,220,50,0.6)", lineHeight:1.5 }}>
+          <div style={{ marginTop:8, padding:"10px 12px", background:"rgba(255,220,50,0.06)", border:"1px solid rgba(255,220,50,0.15)", borderRadius:8, fontSize:11, color:"rgba(255,220,50,0.6)", lineHeight:1.5 }}>
             💡 Play ~20+ games to see the AI adapt to your style
           </div>
         </div>
